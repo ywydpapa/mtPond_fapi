@@ -350,9 +350,37 @@
                         </div>
                     </div>
                     <div class="col-lg-12">
+                        <div class="card shadow mb-4">
+                            <div class="card-header py-3 d-flex justify-content-between align-items-center">
+                                <h6 class="m-0 font-weight-bold text-primary">거래중인 보유 코인 현황</h6>
+                                <small class="text-muted">10초마다 자동 갱신</small>
+                            </div>
+                            <div class="card-body">
+                                <div class="table-responsive">
+                                    <table class="table table-bordered" id="coinstat" width="100%" cellspacing="0">
+                                        <thead>
+                                        <tr style="text-align: center; vertical-align: middle">
+                                            <th>코인명</th>
+                                            <th>보유수량 (미체결포함)</th>
+                                            <th>매수평균가</th>
+                                            <th>현재가</th>
+                                            <th>매수금액</th>
+                                            <th>평가금액</th>
+                                            <th>수익률</th>
+                                        </tr>
+                                        </thead>
+                                        <tbody>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="col-lg-12">
                     <div class="card shadow mb-4">
-                    <div class="card-header py-3">
-                        <h6 class="m-0 font-weight-bold text-primary">주문 현황</h6>
+                    <div class="card-header py-3 d-flex justify-content-between align-items-center">
+                        <h6 class="m-0 font-weight-bold text-primary">주문 현황 (미체결)</h6>
+                        <small class="text-muted">10초마다 자동 갱신</small>
                     </div>
                     <div class="card-body">
                         <div class="table-responsive">
@@ -363,7 +391,7 @@
                                     <th>거래일시</th>
                                     <th>코인명</th>
                                     <th>거래종류</th>
-                                    <th>시가비율</th>
+                                    <th>현재가대비</th>
                                     <th>주문가격</th>
                                     <th>주문수량</th>
                                     <th>주문금액</th>
@@ -388,14 +416,12 @@
                                         <td style="text-align: right">{{ items['remaining_volume'] }}</td>
                                         <td style="text-align: right">{{ "{:,.0f}".format(items['volume']|float * items['price']|float * 0.0005) }}</td>
                                         <td>
-                                        <td>
                                               <button class="btn form-control btn-primary btn-cancel"
                                                       data-uno="{{ user_No }}"
                                                       data-setkey="{{ setkey }}"
-                                                      data-uuid="${items["uuid"]}">
+                                                      data-uuid="{{ items['uuid'] }}">
                                                 거래 취소
                                               </button>
-                                        </td>
                                         </td>
                                     </tr>
                                 {% endfor %}
@@ -677,8 +703,15 @@ document.addEventListener('DOMContentLoaded', function() {
                 connectWebSocket();
             }
         });
+    const initialCoins = {{ mycoins | default([]) | tojson | safe }};
+    const initialCprices = {{ cprices | default([]) | tojson | safe }};
+    updatePriceMap(initialCprices);
+    updateCoinTable(initialCoins);
+
     const orderlist = {{ myorders | default([]) | tojson | safe }};
     updateOrderTable(orderlist);
+
+    setInterval(fetchOrderListAndUpdate, 10000);
 });
 
 // 낙관적 업데이트: 즉시 텍스트 변경, 실패 시 원복
@@ -863,19 +896,87 @@ $('#loss-cut-rate').on('change', function() {
     });
 });
 
+const latestPriceMap = {};
+
+function updatePriceMap(cprices) {
+  if (!Array.isArray(cprices)) return;
+  cprices.forEach(p => {
+    if (p && p.market && p.trade_price != null) {
+      latestPriceMap[p.market] = parseFloat(p.trade_price);
+    }
+  });
+}
+
+function formatPriceKRW(val) {
+  const num = parseFloat(val);
+  if (!isFinite(num) || num <= 0) return '-';
+  if (num < 1) return numberWithCommas(num.toFixed(6));
+  if (num < 100) return numberWithCommas(num.toFixed(2));
+  return numberWithCommas(num.toFixed(0));
+}
+
+function updateCudiff() {
+  document.querySelectorAll('#tradestat tbody tr').forEach(tr => {
+    const marketCell = tr.children[1];
+    const diffCell = tr.querySelector('.cudiff');
+    const priceCell = tr.querySelector('.oprice');
+    if (!marketCell || !diffCell || !priceCell) return;
+    const market = marketCell.textContent.trim();
+    const orderPrice = parseFloat(priceCell.textContent.replace(/,/g, ''));
+    const curPrice = latestPriceMap[market];
+    if (!isFinite(orderPrice) || !isFinite(curPrice) || curPrice <= 0) {
+      diffCell.textContent = '-';
+      return;
+    }
+    const diffPct = ((orderPrice - curPrice) / curPrice) * 100;
+    const color = diffPct > 0 ? 'red' : (diffPct < 0 ? 'blue' : '#6c757d');
+    const sign = diffPct > 0 ? '+' : '';
+    diffCell.innerHTML = `<span style="color:${color}; font-weight:600;">${sign}${diffPct.toFixed(2)}%</span>`;
+  });
+}
+
+function updateCoinTable(coins) {
+  const tableBody = document.querySelector('#coinstat tbody');
+  if (!tableBody) return;
+  if (!Array.isArray(coins) || coins.length === 0) {
+    tableBody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-3">현재 거래중인 보유 코인이 없습니다.</td></tr>';
+    return;
+  }
+  let tbody = "";
+  coins.forEach(c => {
+    const pnl = parseFloat(c.pnl_rate || 0);
+    const pnlColor = pnl > 0 ? 'red' : (pnl < 0 ? 'blue' : '#6c757d');
+    const pnlSign = pnl > 0 ? '+' : '';
+    const qtyStr = parseFloat(c.total_qty || 0).toLocaleString(undefined, { maximumFractionDigits: 6 });
+    tbody += `
+      <tr>
+        <td style="text-align: center; font-weight: 600;">${c.market}</td>
+        <td style="text-align: right;">${qtyStr}</td>
+        <td style="text-align: right;">${formatPriceKRW(c.avg_buy_price)}</td>
+        <td style="text-align: right;">${formatPriceKRW(c.cur_price)}</td>
+        <td style="text-align: right;">${numberWithCommas(Math.round(c.buy_amt || 0))}</td>
+        <td style="text-align: right;">${numberWithCommas(Math.round(c.eval_amt || 0))}</td>
+        <td style="text-align: right; color: ${pnlColor}; font-weight: 600;">${pnlSign}${pnl.toFixed(2)}%</td>
+      </tr>
+    `;
+  });
+  tableBody.innerHTML = tbody;
+}
+
 function fetchOrderListAndUpdate() {
   $.ajax({
     type: 'GET',
     url: `/rest_getmtorder/{{ user_No }}/{{ setkey }}`,
     dataType: 'json',
     success: function(res) {
-      console.log('rest_getorder response:', res);
       let list = null;
       if (Array.isArray(res)) list = res;
       else if (res && Array.isArray(res.data)) list = res.data;
       else if (res && Array.isArray(res.list)) list = res.list;
       else if (res && res.success === true && Array.isArray(res.orders)) list = res.orders;
 
+      if (res && Array.isArray(res.cprices)) updatePriceMap(res.cprices);
+      if (res && Array.isArray(res.coins)) updateCoinTable(res.coins);
       if (list) updateOrderTable(list);
       else console.warn('No order list found in response');
     },
@@ -886,18 +987,26 @@ function fetchOrderListAndUpdate() {
 }
 
 function updateOrderTable(orderlist) {
+    const tableBody = document.querySelector('#tradestat tbody');
+    if (!tableBody) return;
+    if (!Array.isArray(orderlist) || orderlist.length === 0) {
+        tableBody.innerHTML = '<tr><td colspan="10" class="text-center text-muted py-3">현재 대기 중인 미체결 주문이 없습니다.</td></tr>';
+        return;
+    }
     let tbody = "";
     orderlist.forEach(items => {
-        let created_at = items['created_at'].slice(0, 10) + " " + items['created_at'].slice(11, 19);
-        let market = items['market'];
+        let rawCreated = items['created_at'] || '';
+        let created_at = rawCreated.length >= 19 ? (rawCreated.slice(0, 10) + " " + rawCreated.slice(11, 19)) : rawCreated;
+        let market = items['market'] || '';
         let side = items['side'] === 'ask' ? '<span style="color: blue;">매도</span>' : '<span style="color: red;">매수</span>';
         let price = parseFloat(items['price']);
-        let priceStr = price < 1 ? price.toFixed(6) : (price < 100 ? price.toFixed(2) : price.toFixed(0));
-        priceStr = numberWithCommas(priceStr);
-        let volume = items['volume'];
-        let ovalue = numberWithCommas((parseFloat(items['volume']) * parseFloat(items['price'])).toFixed(0));
-        let remaining = items['remaining_volume'];
-        let fee = numberWithCommas((parseFloat(items['volume']) * parseFloat(items['price']) * 0.0005).toFixed(0));
+        let volume = parseFloat(items['volume']);
+        let priceStr = isFinite(price) ? formatPriceKRW(price) : '시장가';
+        let volStr = isFinite(volume) ? items['volume'] : '-';
+        let ovalueNum = (isFinite(price) && isFinite(volume)) ? (volume * price) : 0;
+        let ovalue = ovalueNum > 0 ? numberWithCommas(ovalueNum.toFixed(0)) : '-';
+        let remaining = items['remaining_volume'] != null ? items['remaining_volume'] : '-';
+        let fee = ovalueNum > 0 ? numberWithCommas((ovalueNum * 0.0005).toFixed(0)) : '-';
         let row = `
         <tr>
             <td style="text-align: center">${created_at}</td>
@@ -905,7 +1014,7 @@ function updateOrderTable(orderlist) {
             <td style="text-align: center">${side}</td>
             <td style="text-align: center" class="cudiff"></td>
             <td style="text-align: right" class="oprice">${priceStr}</td>
-            <td style="text-align: right" class="ovol">${volume}</td>
+            <td style="text-align: right" class="ovol">${volStr}</td>
             <td style="text-align: right" class="ovalue">${ovalue}</td>
             <td style="text-align: right">${remaining}</td>
             <td style="text-align: right">${fee}</td>
@@ -921,11 +1030,9 @@ function updateOrderTable(orderlist) {
         `;
         tbody += row;
     });
-    const tableBody = document.querySelector('#tradestat tbody');
-    if (tableBody) tableBody.innerHTML = tbody;
+    tableBody.innerHTML = tbody;
 
-    // 시가비율(cudiff) 갱신 로직이 별도라면 필요 시 호출
-    if (typeof updateCudiff === "function") updateCudiff();
+    updateCudiff();
 }
 </script>
 </body>

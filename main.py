@@ -480,9 +480,12 @@ async def checkwallet(uno: int, setkey: str, db: AsyncSession):
     try:
         key1, key2 = await getKeys(uno, setkey, db)
         if not key1 or not key2:
+            key1, key2 = await api_getKeys(uno, db)
+        if not key1 or not key2:
             return []
-        upbit = pyupbit.Upbit(key1, key2)
-        return await asyncio.to_thread(upbit.get_balances)
+        upbit = pyupbit.Upbit(key1.strip(), key2.strip())
+        balances = await asyncio.to_thread(upbit.get_balances)
+        return balances if isinstance(balances, list) else []
     except Exception as e:
         print("지갑 불러오기 에러:", e)
         return []
@@ -626,19 +629,76 @@ async def get_orderlist(userno: int, setkey: str, slot: int, db: AsyncSession):
         return []
 
 
+async def _fetch_upbit_open_orders(key1: Optional[str], key2: Optional[str]) -> list:
+    """업비트 전체 미체결 주문(state=wait)을 단 1회 비동기 호출로 조회합니다."""
+    if not key1 or not key2:
+        return []
+    try:
+        upbit = pyupbit.Upbit(key1.strip(), key2.strip())
+        query = {"state": "wait", "page": 1, "limit": 100, "order_by": "desc"}
+        headers = upbit._request_headers(query)
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            res = await client.get("https://api.upbit.com/v1/orders", headers=headers, params=query)
+            if res.status_code != 200:
+                print(f"업비트 미체결 주문 조회 실패 ({res.status_code}): {res.text}")
+                return []
+            data = res.json()
+            return data if isinstance(data, list) else []
+    except Exception as e:
+        print("업비트 미체결 주문 조회 예외:", e)
+        return []
+
+
+def _build_active_coins(balances: list, cprices: list) -> list:
+    """지갑 잔고 중 KRW를 제외한 거래중 보유 코인 목록과 평가손익을 계산합니다."""
+    if not isinstance(balances, list):
+        return []
+    price_map = {p["market"]: float(p["trade_price"]) for p in (cprices or []) if p.get("market") and p.get("trade_price")}
+    active_coins = []
+    for item in balances:
+        currency = item.get("currency")
+        if not currency or currency == "KRW":
+            continue
+        market = f"KRW-{currency}"
+        if market not in price_map:
+            continue
+        try:
+            bal = float(item.get("balance") or 0)
+            locked = float(item.get("locked") or 0)
+            total_qty = bal + locked
+            avg_price = float(item.get("avg_buy_price") or 0)
+        except (TypeError, ValueError):
+            continue
+        if total_qty <= 0 or avg_price <= 0:
+            continue
+        cur_price = price_map[market]
+        buy_amt = total_qty * avg_price
+        eval_amt = total_qty * cur_price
+        if eval_amt < 1000:
+            continue
+        pnl_rate = ((cur_price - avg_price) / avg_price * 100.0) if avg_price > 0 else 0.0
+        active_coins.append({
+            "market": market,
+            "currency": currency,
+            "balance": bal,
+            "locked": locked,
+            "total_qty": total_qty,
+            "avg_buy_price": avg_price,
+            "cur_price": cur_price,
+            "buy_amt": buy_amt,
+            "eval_amt": eval_amt,
+            "pnl_rate": round(pnl_rate, 2),
+        })
+    active_coins.sort(key=lambda x: x["eval_amt"], reverse=True)
+    return active_coins
+
+
 async def get_mtorderlist(userno: int, setkey: str, db: AsyncSession):
     try:
         key1, key2 = await getKeys(userno, setkey, db)
-        upbit = pyupbit.Upbit(key1, key2)
-        setups = await checkwallet(userno, setkey, db)
-        orders = []
-        for setup in setups:
-            if setup.get("currency") != "KRW":
-                coink = "KRW-" + setup["currency"]
-                order = await asyncio.to_thread(upbit.get_order, coink)
-                if order and isinstance(order, list):
-                    orders.extend(order)
-        return orders
+        if not key1 or not key2:
+            key1, key2 = await api_getKeys(userno, db)
+        return await _fetch_upbit_open_orders(key1, key2)
     except Exception as e:
         print("mt주문내용 불러오기 에러:", e)
         return []
@@ -647,16 +707,7 @@ async def get_mtorderlist(userno: int, setkey: str, db: AsyncSession):
 async def api_mtorderlist(userno: int, db: AsyncSession):
     try:
         key1, key2 = await api_getKeys(userno, db)
-        upbit = pyupbit.Upbit(key1, key2)
-        setups = await api_checkwallet(userno, db)
-        orders = []
-        for setup in setups:
-            if setup.get("currency") != "KRW":
-                coink = "KRW-" + setup["currency"]
-                order = await asyncio.to_thread(upbit.get_order, coink)
-                if order and isinstance(order, list):
-                    orders.extend(order)
-        return orders
+        return await _fetch_upbit_open_orders(key1, key2)
     except Exception as e:
         print("mt주문내용 불러오기 에러:", e)
         return []
@@ -1344,11 +1395,17 @@ async def mymtpondstat(request: Request, userno: int, setkey: str, user_session:
     martin_enabled = mysettings[0].get("martinYN") == "Y" if mysettings else False
     mycoins = await checkwallet(userno, setkey, db)
     myorders = await get_mtorderlist(userno, setkey, db)
+    try:
+        cprices = await get_current_prices()
+    except Exception:
+        cprices = []
+    active_coins = _build_active_coins(mycoins, cprices)
     return templates.TemplateResponse('/trade/mypondmain.html', {
         "request": request, "user_No": userno, "user_Name": userName,
         "user_Role": userRole, "setkey": setkey, "license": userLicense,
         "onoffstat": onoffstat[0] if onoffstat else 'N',
-        "mysettings": mysettings, "myorders": myorders, "mycoins": mycoins,
+        "mysettings": mysettings, "myorders": myorders, "mycoins": active_coins,
+        "cprices": cprices,
         "active_version": active_version, "losscut_enabled": losscut_enabled,
         "martin_enabled": martin_enabled
     })
@@ -1564,7 +1621,18 @@ async def restgetorder(userno: int, setkey: str, slot: int, db: AsyncSession = D
 @app.get('/rest_getmtorder/{userno}/{setkey}')
 async def restgetmtorder(userno: int, setkey: str, db: AsyncSession = Depends(get_db)):
     orderlist = await get_mtorderlist(userno, setkey, db)
-    return JSONResponse({"success": True, "data": orderlist})
+    mycoins = await checkwallet(userno, setkey, db)
+    try:
+        cprices = await get_current_prices()
+    except Exception:
+        cprices = []
+    active_coins = _build_active_coins(mycoins, cprices)
+    return JSONResponse({
+        "success": True,
+        "data": orderlist,
+        "coins": active_coins,
+        "cprices": cprices,
+    })
 
 
 @app.post('/cancelOrder')
