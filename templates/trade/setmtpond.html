@@ -69,6 +69,7 @@
                                             <option value="6">6버전 (mtpond6.py) : 4-Bucket 정밀 자산배분 (초기 20% / 물타기 40% / 돌파 10% / 예비금 30%)</option>
                                             <option value="7">7버전 (mtpond7.py) : 일일 1% 특화 퀀트 (선지정가 Spike Catcher + 본절 2단사다리 + BTC필터)</option>
                                             <option value="8">8버전 (mtpond8.py) : 500원 미만 동전주 1~3틱 마이크로 스캘퍼 (초고속 회전 + 고유동성 특화)</option>
+                                            <option value="9">9버전 (mtpond9.py) : 잔여 자산 50% 이상 유지 시 2배 마틴게일 최대 3회 물타기 + 1~3틱 익절 + 급락 대기</option>
                                         </select>
                                     </div>
 
@@ -128,6 +129,13 @@
                                                 <div class="font-weight-bold text-success"><i class="fas fa-coins text-warning"></i> 8버전</div>
                                                 <small class="text-muted d-block mt-1">동전주 1~3틱</small>
                                                 <span class="badge badge-success mt-1">&lt;500원 초고속</span>
+                                            </div>
+                                        </div>
+                                        <div class="col-6 col-md-3 col-lg p-1">
+                                            <div class="card version-card text-center p-2 h-100" data-ver="9" onclick="selectVersion('9')">
+                                                <div class="font-weight-bold text-warning"><i class="fas fa-layer-group"></i> 9버전</div>
+                                                <small class="text-muted d-block mt-1">마틴게일 3회</small>
+                                                <span class="badge badge-warning text-dark mt-1">급락대기+3틱</span>
                                             </div>
                                         </div>
                                     </div>
@@ -501,6 +509,18 @@
             water: "스캘핑 특성상 불필요한 물타기 지양 (최대 1회 제한) + 90초 진입 간격으로 자금 고갈 방지",
             stop: "30분봉 진폭 연동 하드손절(-7.0%~-9.5%) & 대폭락 안전망(-14.0%) + BTC 체력 필터 급락 차단",
             bestFit: "긴 호가 대기 없이 단 1~2호가 틱 흔들림만으로 빠르게 회전하며 고빈도 복리 수익을 쌓고자 하는 투자자"
+        },
+        "9": {
+            engine: "mtpond9.py",
+            title: "9버전 : 잔여 자산 50% 유지 + 2배 마틴게일 최대 3회 물타기 + 1~3틱 익절 + 급락 대기",
+            badge: "마틴게일 무손절 회수형",
+            badgeClass: "badge-warning text-dark",
+            summary: "즉시 손절 대신 잔여 현금 50% 이상을 보존하면서 코인당 할당 예산(총자산/최대코인수 또는 한도금액) 내에서 초기 매수 후 최대 3회까지 2배수(예: 1만→2만→4만→8만) 물타기로 평단가를 낮춰 1~3틱 반등으로 전량 정리하는 실거래 마틴게일 엔진입니다.",
+            entry: "거래량 폭증 + 하락 추세 제외 + BTC NORMAL + 잔여 현금 50% 초과 시 신규 진입",
+            tp: "보유 평단가 기준 1~3틱(+0.20% 이상) 도달 시 전량 지정가 일괄 익절",
+            water: "평단가 대비 3틱(+0.45%) 이상 하락 및 반등 확인 시 잔여 현금 50% 유지 & 코인당 예산 한도 내 최대 3회 2배수 물타기",
+            stop: "즉시 손절 미적용 (BTC 이상 또는 15분봉·3분봉 급락 구간에서는 추가 매수 대기 후 반등 시 정리)",
+            bestFit: "잦은 단타 손절 누적을 피하고, 할당 예산과 50% 현금 안전망 범위 내 분할 물타기로 회수를 목표로 하는 투자자"
         }
     };
 
