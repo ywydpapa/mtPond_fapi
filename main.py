@@ -294,6 +294,18 @@ templates = Jinja2Templates(directory="templates")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    """브라우저의 이전/자동 Service Worker(/sw.js) 요청에 대한 404 방지 및 안전 해제 응답"""
+    js = (
+        "self.addEventListener('install', () => self.skipWaiting());\n"
+        "self.addEventListener('activate', (event) => {\n"
+        "    event.waitUntil(self.registration.unregister());\n"
+        "});\n"
+    )
+    return Response(content=js, media_type="application/javascript")
+
+
 def format_currency(value):
     if isinstance(value, (int, float)):
         return "{:,.0f}".format(value)
@@ -1104,6 +1116,7 @@ async def login(
 
     await setKeys(user_row[0], setkey, db)
     request.session["user_No"] = user_row[0]
+    request.session["user_Id"] = uid.strip()
     request.session["user_Name"] = user_row[1]
     request.session["server_No"] = user_row[2]
     request.session["user_Role"] = user_row[3]
@@ -2115,3 +2128,342 @@ async def api_balance_graph(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="데이터 조회 중 오류가 발생했습니다."
         )
+
+
+# ==========================================
+# 관리자(djkim) 전용: 전체 사용자 자산상태 및 변동내역 모니터링
+# ==========================================
+def is_djkim_admin(request: Request) -> bool:
+    user_id = str(request.session.get("user_Id") or "").strip().lower()
+    user_name = str(request.session.get("user_Name") or "").strip().lower()
+    return user_id == "djkim" or user_name == "djkim"
+
+
+async def _fetch_single_user_live_wallet(
+    user_no: int,
+    key1: Optional[str],
+    key2: Optional[str],
+    cprices: list,
+    price_map: dict,
+) -> dict:
+    if not key1 or not key2:
+        return {
+            "userNo": user_no,
+            "live_ok": False,
+            "apiKeyStatus": "NO_KEY",
+            "apiKeyError": "API 키 미등록",
+            "krw_balance": None,
+            "coin_eval_krw": None,
+            "total_krw": None,
+            "coins": [],
+        }
+    try:
+        upbit = pyupbit.Upbit(key1.strip(), key2.strip())
+        headers = upbit._request_headers()
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            res = await client.get("https://api.upbit.com/v1/accounts", headers=headers)
+            data = res.json()
+
+        if res.status_code != 200 or not isinstance(data, list):
+            err_info = data.get("error", {}) if isinstance(data, dict) else {}
+            err_name = str(err_info.get("name") or "").strip().lower()
+            err_msg = str(err_info.get("message") or f"HTTP {res.status_code}").strip()
+
+            if err_name == "expired_access_key" or "expired" in err_msg.lower():
+                key_status = "EXPIRED"
+            elif err_name in ("invalid_access_key", "jwt_verification", "no_authorization_ip", "out_of_scope") or res.status_code == 401:
+                key_status = "INVALID"
+            else:
+                key_status = "ERROR"
+
+            return {
+                "userNo": user_no,
+                "live_ok": False,
+                "apiKeyStatus": key_status,
+                "apiKeyError": f"{err_name}: {err_msg}" if err_name else err_msg,
+                "krw_balance": None,
+                "coin_eval_krw": None,
+                "total_krw": None,
+                "coins": [],
+            }
+
+        balances = data
+        krw_balance = 0.0
+        for item in balances:
+            if item.get("currency") == "KRW":
+                krw_balance = float(item.get("balance") or 0) + float(item.get("locked") or 0)
+                break
+
+        active_coins = _build_active_coins(balances, cprices)
+        coin_eval_krw = sum(c["eval_amt"] for c in active_coins)
+        total_krw = krw_balance + coin_eval_krw
+        return {
+            "userNo": user_no,
+            "live_ok": True,
+            "apiKeyStatus": "VALID",
+            "apiKeyError": "",
+            "krw_balance": round(krw_balance),
+            "coin_eval_krw": round(coin_eval_krw),
+            "total_krw": round(total_krw),
+            "coins": active_coins,
+        }
+    except Exception as e:
+        print(f"[ADMIN-ASSETS][WARN] userNo={user_no} 실시간 잔고 조회 실패: {e}")
+        return {
+            "userNo": user_no,
+            "live_ok": False,
+            "apiKeyStatus": "ERROR",
+            "apiKeyError": str(e),
+            "krw_balance": None,
+            "coin_eval_krw": None,
+            "total_krw": None,
+            "coins": [],
+        }
+
+
+async def _fetch_all_users_assets(db: AsyncSession) -> dict:
+    # 1. 전체 사용자 조회
+    user_sql = text("""
+        SELECT userNo, userId, userName, serverNo, userRole, apiKey1, apiKey2, lastLogin
+        FROM traceUser
+        WHERE attrib NOT LIKE :xattr
+        ORDER BY userNo ASC
+    """)
+    user_res = await db.execute(user_sql, {"xattr": "%XXX%"})
+    users = user_res.fetchall()
+
+    # 2. mtSetup 조회 (봇 ON/OFF, 버전 등)
+    setup_sql = text("""
+        SELECT userNo, activeYN, activeVer, initAmt, addAmt, limitAmt, maxCoincnt
+        FROM mtSetup
+        WHERE attrib NOT LIKE :xattr
+    """)
+    setup_res = await db.execute(setup_sql, {"xattr": "%XXX%"})
+    setup_map = {}
+    for s in setup_res.fetchall():
+        setup_map[s[0]] = {
+            "activeYN": s[1] or "N",
+            "activeVer": s[2],
+            "initAmt": int(s[3] or 0),
+            "addAmt": int(s[4] or 0),
+            "limitAmt": int(s[5] or 0),
+            "maxCoincnt": int(s[6] or 0),
+        }
+
+    # 3. walletBalance 최근 내역 조회 (최신 2000건 기준 사용자별 그룹핑)
+    bal_sql = text("""
+        SELECT userNo, timeStamp, totalKRW, balanceKRW
+        FROM walletBalance
+        WHERE attrib NOT LIKE :xattr
+        ORDER BY timeStamp DESC
+        LIMIT 2000
+    """)
+    bal_res = await db.execute(bal_sql, {"xattr": "%XXX%"})
+    history_map: Dict[int, list] = {}
+    for r in bal_res.fetchall():
+        uno = r[0]
+        ts = r[1]
+        ts_str = ts.strftime("%Y-%m-%d %H:%M") if isinstance(ts, datetime) else str(ts)
+        entry = {
+            "timeStamp": ts_str,
+            "dt": ts if isinstance(ts, datetime) else None,
+            "totalKRW": int(r[2]) if r[2] is not None else 0,
+            "balanceKRW": int(r[3]) if r[3] is not None else 0,
+        }
+        history_map.setdefault(uno, []).append(entry)
+
+    # 4. 현재가 1회 조회 + 실시간 잔고 병렬 조회
+    try:
+        cprices = await get_current_prices()
+    except Exception:
+        cprices = []
+    price_map = {p["market"]: float(p["trade_price"]) for p in (cprices or []) if p.get("market") and p.get("trade_price")}
+
+    live_results = await asyncio.gather(*(
+        _fetch_single_user_live_wallet(u[0], u[5], u[6], cprices, price_map)
+        for u in users
+    ))
+    live_map = {item["userNo"]: item for item in live_results}
+
+    # 5. 사용자별 통합 데이터 조립
+    now_dt = datetime.now()
+    user_cards = []
+    sum_total_krw = 0
+    sum_krw_balance = 0
+    sum_day_diff = 0
+    active_bot_count = 0
+    expired_key_count = 0
+
+    for u in users:
+        uno, uid, uname, svr_no, urole, k1, k2, last_login = u
+        setup_info = setup_map.get(uno, {"activeYN": "N", "activeVer": None, "initAmt": 0, "addAmt": 0, "limitAmt": 0, "maxCoincnt": 0})
+        if setup_info["activeYN"] == "Y":
+            active_bot_count += 1
+
+        live = live_map.get(uno, {})
+        hist_desc = history_map.get(uno, [])
+        hist_asc = list(reversed(hist_desc[:60]))
+
+        latest_db_total = hist_desc[0]["totalKRW"] if hist_desc else 0
+        latest_db_krw = hist_desc[0]["balanceKRW"] if hist_desc else 0
+
+        total_krw = live["total_krw"] if live.get("live_ok") and live.get("total_krw") is not None else latest_db_total
+        krw_balance = live["krw_balance"] if live.get("live_ok") and live.get("krw_balance") is not None else latest_db_krw
+        coin_eval_krw = live["coin_eval_krw"] if live.get("live_ok") and live.get("coin_eval_krw") is not None else max(0, total_krw - krw_balance)
+
+        # 직전 기록 대비 변동 (실시간 값이 있으면 최신 DB 기록 또는 직전 기록과 비교)
+        prev_base = hist_desc[1]["totalKRW"] if len(hist_desc) >= 2 else (hist_desc[0]["totalKRW"] if hist_desc else total_krw)
+        if live.get("live_ok") and hist_desc:
+            prev_base = hist_desc[0]["totalKRW"]
+        prev_diff = total_krw - prev_base
+        prev_diff_pct = round((prev_diff / prev_base * 100.0), 2) if prev_base > 0 else 0.0
+
+        # 24시간 전(또는 가장 가까운 과거) 대비 변동
+        day_base = None
+        for h in hist_desc:
+            if h["dt"] and (now_dt - h["dt"]).total_seconds() >= 20 * 3600:
+                day_base = h["totalKRW"]
+                break
+        if day_base is None and len(hist_desc) >= 8:
+            day_base = hist_desc[7]["totalKRW"]
+        elif day_base is None and hist_desc:
+            day_base = hist_desc[-1]["totalKRW"]
+
+        day_diff = (total_krw - day_base) if day_base is not None else 0
+        day_diff_pct = round((day_diff / day_base * 100.0), 2) if day_base and day_base > 0 else 0.0
+
+        sum_total_krw += total_krw
+        sum_krw_balance += krw_balance
+        sum_day_diff += day_diff
+
+        last_login_str = last_login.strftime("%Y-%m-%d %H:%M") if isinstance(last_login, datetime) else (str(last_login) if last_login else "-")
+        api_key_status = live.get("apiKeyStatus") or ("NO_KEY" if not (k1 and k2) else "ERROR")
+        api_key_error = live.get("apiKeyError") or ""
+        if api_key_status == "EXPIRED":
+            expired_key_count += 1
+
+        user_cards.append({
+            "userNo": uno,
+            "userId": uid,
+            "userName": uname,
+            "serverNo": svr_no,
+            "userRole": urole,
+            "hasApiKey": bool(k1 and k2),
+            "liveOk": bool(live.get("live_ok")),
+            "apiKeyStatus": api_key_status,
+            "apiKeyError": api_key_error,
+            "lastLogin": last_login_str,
+            "activeYN": setup_info["activeYN"],
+            "activeVer": setup_info["activeVer"],
+            "maxCoincnt": setup_info["maxCoincnt"],
+            "limitAmt": setup_info["limitAmt"],
+            "totalKRW": total_krw,
+            "balanceKRW": krw_balance,
+            "coinEvalKRW": coin_eval_krw,
+            "coinCount": len(live.get("coins") or []),
+            "coins": live.get("coins") or [],
+            "prevDiff": prev_diff,
+            "prevDiffPct": prev_diff_pct,
+            "dayDiff": day_diff,
+            "dayDiffPct": day_diff_pct,
+            "history": [{"timeStamp": h["timeStamp"], "totalKRW": h["totalKRW"], "balanceKRW": h["balanceKRW"]} for h in hist_asc],
+        })
+
+    return {
+        "updatedAt": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "summary": {
+            "totalUsers": len(user_cards),
+            "activeBots": active_bot_count,
+            "expiredKeyCount": expired_key_count,
+            "sumTotalKRW": sum_total_krw,
+            "sumBalanceKRW": sum_krw_balance,
+            "sumCoinEvalKRW": max(0, sum_total_krw - sum_krw_balance),
+            "sumDayDiff": sum_day_diff,
+        },
+        "users": user_cards,
+    }
+
+
+@app.get("/admin/users-assets")
+async def admin_users_assets_page(
+    request: Request,
+    user_session: int = Depends(require_login),
+    db: AsyncSession = Depends(get_db),
+):
+    if not is_djkim_admin(request):
+        return RedirectResponse(url="/market-home", status_code=303)
+
+    overview = await _fetch_all_users_assets(db)
+    return templates.TemplateResponse(
+        "/wallet/admin_users_assets.html",
+        {
+            "request": request,
+            "user_No": user_session,
+            "user_Name": request.session.get("user_Name"),
+            "user_Role": request.session.get("user_Role"),
+            "setkey": request.session.get("setKey"),
+            "overview": overview,
+        },
+    )
+
+
+@app.get("/api/admin/users-assets")
+async def api_admin_users_assets(
+    request: Request,
+    user_session: int = Depends(require_login),
+    db: AsyncSession = Depends(get_db),
+):
+    if not is_djkim_admin(request):
+        raise HTTPException(status_code=403, detail="djkim 관리자만 접근할 수 있습니다.")
+    overview = await _fetch_all_users_assets(db)
+    return JSONResponse({"success": True, **overview})
+
+
+@app.get("/api/admin/user-assets/{target_uno}")
+async def api_admin_single_user_assets(
+    target_uno: int,
+    request: Request,
+    limit: int = Query(120, ge=1, le=500),
+    user_session: int = Depends(require_login),
+    db: AsyncSession = Depends(get_db),
+):
+    if not is_djkim_admin(request):
+        raise HTTPException(status_code=403, detail="djkim 관리자만 접근할 수 있습니다.")
+
+    u_sql = text("SELECT userNo, userId, userName, apiKey1, apiKey2 FROM traceUser WHERE userNo = :uno AND attrib NOT LIKE :xattr LIMIT 1")
+    u_row = (await db.execute(u_sql, {"uno": target_uno, "xattr": "%XXX%"})).fetchone()
+    if not u_row:
+        raise HTTPException(status_code=404, detail="사용자를 찾을 수 없습니다.")
+
+    try:
+        cprices = await get_current_prices()
+    except Exception:
+        cprices = []
+    price_map = {p["market"]: float(p["trade_price"]) for p in (cprices or []) if p.get("market") and p.get("trade_price")}
+    live = await _fetch_single_user_live_wallet(u_row[0], u_row[3], u_row[4], cprices, price_map)
+
+    hist_sql = text("""
+        SELECT timeStamp, totalKRW, balanceKRW
+        FROM walletBalance
+        WHERE userNo = :uno AND attrib NOT LIKE :xattr
+        ORDER BY timeStamp DESC
+        LIMIT :limit
+    """)
+    hist_rows = (await db.execute(hist_sql, {"uno": target_uno, "xattr": "%XXX%", "limit": limit})).fetchall()
+    history_desc = [
+        {
+            "timeStamp": r[0].strftime("%Y-%m-%d %H:%M") if isinstance(r[0], datetime) else str(r[0]),
+            "totalKRW": int(r[1]) if r[1] is not None else 0,
+            "balanceKRW": int(r[2]) if r[2] is not None else 0,
+        }
+        for r in hist_rows
+    ]
+
+    return JSONResponse({
+        "success": True,
+        "userNo": u_row[0],
+        "userId": u_row[1],
+        "userName": u_row[2],
+        "live": live,
+        "history": list(reversed(history_desc)),
+    })
