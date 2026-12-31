@@ -72,6 +72,7 @@
                                             <option value="9">9버전 (mtpond9.py) : 잔여 자산 50% 이상 유지 시 2배 마틴게일 최대 3회 물타기 + 1~3틱 익절 + 급락 대기</option>
                                             <option value="10">10버전 (mtpond10.py) : 500원 미만 v8 매수·1~3틱 익절 + 미상승 시 v9 방식 2회 마틴게일 탈출</option>
                                             <option value="11">11버전 (mtpond11.py) : v10 기반 + 거래 고착 시 최소 20% 예비비 유지하며 추가 종목 한계 매수</option>
+                                            <option value="12">12버전 (mtpond12.py) : v11 기반 + 고착 시 추가 구매 코인 개수 지정 (기본 3개)</option>
                                         </select>
                                     </div>
 
@@ -152,6 +153,13 @@
                                                 <div class="font-weight-bold text-primary"><i class="fas fa-bolt"></i> 11버전</div>
                                                 <small class="text-muted d-block mt-1">v10+고착매수</small>
                                                 <span class="badge badge-primary mt-1">20%예비 한계매수</span>
+                                            </div>
+                                        </div>
+                                        <div class="col-6 col-md-3 col-lg p-1">
+                                            <div class="card version-card text-center p-2 h-100" data-ver="12" onclick="selectVersion('12')">
+                                                <div class="font-weight-bold text-success"><i class="fas fa-sliders-h"></i> 12버전</div>
+                                                <small class="text-muted d-block mt-1">v11+개수제한</small>
+                                                <span class="badge badge-success mt-1">기본 3개 추가</span>
                                             </div>
                                         </div>
                                     </div>
@@ -394,6 +402,26 @@
                                                     <small class="text-muted">※ 실제 손절은 코인별 30분봉 진폭(v30)에 연동된 동적 손절선(-2%~-4%) 및 대폭락 안전망(-6%~-8.5%)이 자동 작동합니다.</small>
                                                 </td>
                                             </tr>
+                                            <tr>
+                                                <td class="align-middle bg-light"><h6 class="font-weight-bold mb-0 text-dark">v11/v12 고착 추가매수 설정</h6></td>
+                                                <td colspan="2">
+                                                    <div class="row">
+                                                        <div class="col-md-4 mb-2">
+                                                            <label class="small font-weight-bold mb-1" for="stagnant_minutes">고착 대기 시간 (분)</label>
+                                                            <input type="number" class="form-control form-control-sm" id="stagnant_minutes" name="stagnant_minutes"
+                                                                   min="1" max="10080" step="1"
+                                                                   value="{{ extra_setup.stagnantMinutes if extra_setup and extra_setup.stagnantMinutes is defined else 60 }}">
+                                                        </div>
+                                                        <div class="col-md-4 mb-2">
+                                                            <label class="small font-weight-bold mb-1" for="stagnant_max_buy_count">v12 추가 매수 코인 수 (개)</label>
+                                                            <input type="number" class="form-control form-control-sm" id="stagnant_max_buy_count" name="stagnant_max_buy_count"
+                                                                   min="1" max="50" step="1"
+                                                                   value="{{ extra_setup.stagnantMaxBuyCount if extra_setup and extra_setup.stagnantMaxBuyCount is defined else 3 }}">
+                                                        </div>
+                                                    </div>
+                                                    <small class="text-muted">※ v11/v12에서 거래 고착 시 대기 시간(기본 60분)과 v12 추가 매수 코인 개수(기본 3개)를 지정할 수 있습니다.</small>
+                                                </td>
+                                            </tr>
                                         </table>
                                     </div>
                                 </div>
@@ -561,6 +589,18 @@
             water: "v10과 동일 (평단 대비 3틱·0.45% 하락 & 반등 확인 시 최대 2회 2배수 물타기)",
             stop: "즉시 손절 미적용 (급락 대기 + 고착 시 20% 예비비 유지 한계 매수)",
             bestFit: "종목이 묶여 거래가 멈추는 고착 시간을 줄이고 예비 자금 한도 내에서 적극적으로 추가 회전 기회를 잡고자 하는 투자자"
+        },
+        "12": {
+            engine: "mtpond12.py",
+            title: "12버전 : v11 기반 + 고착 시 추가 구매 코인 개수 지정 (기본 3개)",
+            badge: "v11 + 추가매수 개수 제어",
+            badgeClass: "badge-success",
+            summary: "v11과 동일하게 동작하되, 고착 상태 진입 시 추가로 매수하는 코인의 최대 개수(기본 3개, 미지정 시 3개)를 지정해 예비비 과소진을 방지합니다.",
+            entry: "v10과 동일 (고착 시 최소 20% 예비비 유지 범위에서 지정 개수까지만 추가 종목 매수)",
+            tp: "v10과 동일 (보유 평단가 기준 1~3틱, 최소 +0.20% 도달 시 전량 지정가 일괄 익절)",
+            water: "v10과 동일 (평단 대비 3틱·0.45% 하락 & 반등 확인 시 최대 2회 2배수 물타기)",
+            stop: "즉시 손절 미적용 (급락 대기 + 고착 시 20% 예비비 유지 및 추가 매수 개수 제한)",
+            bestFit: "v11의 고착 해소 추가 매수를 활용하되 한 번에 너무 많은 종목이 매수되지 않도록 개수를 제한하고 싶은 투자자"
         }
     };
 

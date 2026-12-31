@@ -148,6 +148,14 @@ async def sync_mtsetup_to_redis(user_no: int, db: AsyncSession) -> bool:
             return False
 
         setup_dict = dict(row._mapping)
+        try:
+            extra_raw = await redis_client.get(f"mtpond:extra_setup:{user_no}")
+            if extra_raw:
+                extra_data = json.loads(extra_raw)
+                if isinstance(extra_data, dict):
+                    setup_dict.update(extra_data)
+        except Exception:
+            pass
         redis_key = f"mtpond:setup:{user_no}"
         channel_name = f"mtpond:config_channel:{user_no}"
 
@@ -1449,10 +1457,19 @@ async def mypondSet(request: Request, userno: int, db: AsyncSession = Depends(ge
     serverno = request.session.get("server_No")
     mysetups = await get_mtsetups(userno, db)
     current_setup = mysetups[0] if mysetups else {}
+    extra_setup = {"stagnantMinutes": 60, "stagnantMaxBuyCount": 3}
+    try:
+        extra_raw = await redis_client.get(f"mtpond:extra_setup:{userno}")
+        if extra_raw:
+            parsed_extra = json.loads(extra_raw)
+            if isinstance(parsed_extra, dict):
+                extra_setup.update(parsed_extra)
+    except Exception:
+        pass
     return templates.TemplateResponse('/trade/setmtpond.html', {
         "request": request, "coinlist": coinlist, "trcnt": trcnt,
         "user_Name": userName, "setkey": setkey, "user_No": userno, "user_Role": userRole, "server_No": serverno,
-        "current_setup": current_setup
+        "current_setup": current_setup, "extra_setup": extra_setup
     })
 
 
@@ -1524,10 +1541,12 @@ async def setupmtponds(
         limitamt: str = Form(...),
         minmargin: str = Form(...),
         lcrate: Optional[str] = Form(None),
-        activeVer: int = Form(..., ge=1, le=11),
+        activeVer: int = Form(..., ge=1, le=12),
         setkey: str = Form(...),
         maxcoincnt: Optional[str] = Form(None),
         totalamt: Optional[str] = Form(None),
+        stagnant_minutes: Optional[str] = Form(None),
+        stagnant_max_buy_count: Optional[str] = Form(None),
         db: AsyncSession = Depends(get_db),
 ):
     uno = int(userno)
@@ -1558,6 +1577,25 @@ async def setupmtponds(
     limitp = str(limit_amount)
     lcr = lcrate or '0'
     minm = minmargin.replace(',', '') if minmargin else '0'
+
+    try:
+        stagnant_min_val = max(1, min(10080, int(stagnant_minutes))) if stagnant_minutes else 60
+    except ValueError:
+        stagnant_min_val = 60
+    try:
+        stagnant_max_cnt_val = max(1, min(50, int(stagnant_max_buy_count))) if stagnant_max_buy_count else 3
+    except ValueError:
+        stagnant_max_cnt_val = 3
+    try:
+        await redis_client.set(
+            f"mtpond:extra_setup:{uno}",
+            json.dumps({
+                "stagnantMinutes": stagnant_min_val,
+                "stagnantMaxBuyCount": stagnant_max_cnt_val,
+            }),
+        )
+    except Exception:
+        pass
 
     await erasemtpondsetup(uno, setkey, db)
     if not await setupmymtpondset(uno, setkey, initp, addp, limitp, minm, lcr, activeVer, db, maxcoincnt=max_coins):
